@@ -1,0 +1,10 @@
+{
+  "actor": "payments-worker",
+  "args": {
+    "change_type": "bank_account",
+    "new_account_ref": "acct-redacted-new",
+    "source": "vendor_portal",
+    "vendor_id": "vendor-123"
+  },
+  "tool": "vendor_payment.update_bank_account"
+}

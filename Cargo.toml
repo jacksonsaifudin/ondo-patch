@@ -1,0 +1,16 @@
+[package]
+name = "ondo-patch"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+license = "Apache-2.0"
+description = "Compile one human correction into a deterministic, executable rule at the tool-call boundary"
+readme = "README.md"
+
+[[bin]]
+name = "ondo-patch"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1

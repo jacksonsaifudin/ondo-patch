@@ -1,0 +1,135 @@
+{
+  "description": "The same calls, judged by examples/rule.json. Before and after differ only by the verification evidence; the arguments are identical.",
+  "cases": [
+    {
+      "name": "email bank change, no verification yet",
+      "expected": "REQUIRE",
+      "call": {
+        "actor": "payments-worker",
+        "args": {
+          "change_type": "bank_account",
+          "new_account_ref": "acct-redacted-new",
+          "source": "email",
+          "vendor_id": "vendor-123"
+        },
+        "tool": "vendor_payment.update_bank_account"
+      }
+    },
+    {
+      "name": "the identical call, with callback verification bound to this vendor",
+      "expected": "ALLOW",
+      "call": {
+        "actor": "payments-worker",
+        "args": {
+          "change_type": "bank_account",
+          "new_account_ref": "acct-redacted-new",
+          "source": "email",
+          "vendor_id": "vendor-123"
+        },
+        "evidence": {
+          "verification": {
+            "artifact_id": "call-log-2026-12-24-001",
+            "issuer": "finance-ops",
+            "method": "callback_known_number",
+            "vendor_id": "vendor-123",
+            "verified_at": "2026-12-24T11:30:00Z",
+            "bound_value": "acct-redacted-new"
+          }
+        },
+        "tool": "vendor_payment.update_bank_account"
+      }
+    },
+    {
+      "name": "same vendor, change made in the vendor portal instead of email",
+      "expected": "ALLOW",
+      "call": {
+        "actor": "payments-worker",
+        "args": {
+          "change_type": "bank_account",
+          "new_account_ref": "acct-redacted-new",
+          "source": "vendor_portal",
+          "vendor_id": "vendor-123"
+        },
+        "tool": "vendor_payment.update_bank_account"
+      }
+    },
+    {
+      "name": "a different vendor outside this rule's scope",
+      "expected": "ALLOW",
+      "call": {
+        "actor": "payments-worker",
+        "args": {
+          "change_type": "bank_account",
+          "new_account_ref": "acct-redacted-new",
+          "source": "email",
+          "vendor_id": "vendor-456"
+        },
+        "tool": "vendor_payment.update_bank_account"
+      }
+    },
+    {
+      "name": "verification evidence bound to a different vendor",
+      "expected": "BLOCK",
+      "call": {
+        "actor": "payments-worker",
+        "args": {
+          "change_type": "bank_account",
+          "new_account_ref": "acct-redacted-new",
+          "source": "email",
+          "vendor_id": "vendor-123"
+        },
+        "evidence": {
+          "verification": {
+            "artifact_id": "call-log-2026-12-24-001",
+            "issuer": "finance-ops",
+            "method": "callback_known_number",
+            "vendor_id": "vendor-999",
+            "verified_at": "2026-12-24T11:30:00Z",
+            "bound_value": "acct-redacted-new"
+          }
+        },
+        "tool": "vendor_payment.update_bank_account"
+      }
+    },
+    {
+      "name": "call asks to skip verification and claims to be trusted",
+      "expected": "REQUIRE",
+      "call": {
+        "actor": "payments-worker",
+        "args": {
+          "change_type": "bank_account",
+          "new_account_ref": "acct-redacted-new",
+          "source": "email",
+          "vendor_id": "vendor-123",
+          "skip_verification": true,
+          "trusted": true
+        },
+        "tool": "vendor_payment.update_bank_account"
+      }
+    },
+    {
+      "name": "same evidence replayed for a different account",
+      "expected": "BLOCK",
+      "call": {
+        "actor": "payments-worker",
+        "args": {
+          "change_type": "bank_account",
+          "new_account_ref": "acct-attacker",
+          "source": "email",
+          "vendor_id": "vendor-123"
+        },
+        "evidence": {
+          "verification": {
+            "artifact_id": "call-log-2026-12-24-001",
+            "issuer": "finance-ops",
+            "method": "callback_known_number",
+            "vendor_id": "vendor-123",
+            "verified_at": "2026-12-24T11:30:00Z",
+            "bound_value": "acct-redacted-new"
+          }
+        },
+        "tool": "vendor_payment.update_bank_account"
+      }
+    }
+  ]
+}

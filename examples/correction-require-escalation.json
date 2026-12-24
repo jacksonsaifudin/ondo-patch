@@ -1,0 +1,13 @@
+{
+  "template": "require_escalation",
+  "id": "large-payout-escalation",
+  "tool": "payout.send",
+  "amount_field": "args.amount",
+  "threshold": 5000,
+  "issuer": "finance-ops",
+  "proposed_by": "finance-lead",
+  "expires_at": "2027-06-30T00:00:00Z",
+  "description": "Payouts above 5000 need a named approver sign-off for the exact amount.",
+  "approver": "finance-lead",
+  "bind_field": "args.recipient"
+}

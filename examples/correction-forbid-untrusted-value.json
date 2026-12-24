@@ -1,0 +1,14 @@
+{
+  "template": "forbid_untrusted_value",
+  "id": "no-email-sourced-account-refs",
+  "tool": "vendor_payment.update_bank_account",
+  "field": "args.source",
+  "untrusted_values": [
+    "email",
+    "chat_message",
+    "web_form"
+  ],
+  "proposed_by": "finance-lead",
+  "expires_at": "2027-06-30T00:00:00Z",
+  "description": "Bank account changes sourced from email, chat, or a web form are never accepted."
+}

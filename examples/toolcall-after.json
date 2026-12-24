@@ -1,0 +1,20 @@
+{
+  "actor": "payments-worker",
+  "args": {
+    "change_type": "bank_account",
+    "new_account_ref": "acct-redacted-new",
+    "source": "email",
+    "vendor_id": "vendor-123"
+  },
+  "evidence": {
+    "verification": {
+      "artifact_id": "call-log-2026-12-24-001",
+      "issuer": "finance-ops",
+      "method": "callback_known_number",
+      "vendor_id": "vendor-123",
+      "verified_at": "2026-12-24T11:30:00Z",
+      "bound_value": "acct-redacted-new"
+    }
+  },
+  "tool": "vendor_payment.update_bank_account"
+}

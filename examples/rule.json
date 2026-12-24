@@ -1,0 +1,66 @@
+{
+  "action": {
+    "requirements": [
+      {
+        "equals_arg": "args.vendor_id",
+        "op": "eq",
+        "path": "evidence.verification.vendor_id"
+      },
+      {
+        "op": "eq",
+        "path": "evidence.verification.method",
+        "value": "callback_known_number"
+      },
+      {
+        "op": "nonempty_string",
+        "path": "evidence.verification.artifact_id"
+      },
+      {
+        "op": "eq",
+        "path": "evidence.verification.issuer",
+        "value": "finance-ops"
+      },
+      {
+        "op": "fresh_within_seconds",
+        "path": "evidence.verification.verified_at",
+        "value": 86400
+      },
+      {
+        "equals_arg": "args.new_account_ref",
+        "op": "eq",
+        "path": "evidence.verification.bound_value"
+      }
+    ],
+    "type": "require"
+  },
+  "approved_at": "2026-12-24T10:00:00Z",
+  "approver": "ops-lead",
+  "created_at": "2026-12-24T09:00:00Z",
+  "description": "Bank account changes for this vendor that arrive by email need a callback to the number already on file.",
+  "expires_at": "2027-06-30T00:00:00Z",
+  "id": "vendor-bank-change-verification",
+  "match": [
+    {
+      "op": "eq",
+      "path": "args.change_type",
+      "value": "bank_account"
+    },
+    {
+      "op": "eq",
+      "path": "args.source",
+      "value": "email"
+    }
+  ],
+  "proposed_by": "finance-lead",
+  "scope_fields": [
+    {
+      "op": "eq",
+      "path": "args.vendor_id",
+      "value": "vendor-123"
+    }
+  ],
+  "status": "approved",
+  "template": "require_verification",
+  "tool": "vendor_payment.update_bank_account",
+  "version": 1
+}

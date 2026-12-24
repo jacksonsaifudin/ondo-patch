@@ -1,0 +1,12 @@
+{
+  "template": "max_amount",
+  "id": "payout-ceiling-usd",
+  "tool": "payout.send",
+  "amount_field": "args.amount",
+  "limit": 10000,
+  "currency_field": "args.currency",
+  "currency": "usd",
+  "proposed_by": "finance-lead",
+  "expires_at": "2027-06-30T00:00:00Z",
+  "description": "Single payouts above 10000 USD do not go through this tool."
+}

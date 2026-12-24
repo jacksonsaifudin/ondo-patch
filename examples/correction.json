@@ -1,0 +1,15 @@
+{
+  "bind_field": "args.new_account_ref",
+  "change_type": "bank_account",
+  "description": "Bank account changes for this vendor that arrive by email need a callback to the number already on file.",
+  "expires_at": "2027-06-30T00:00:00Z",
+  "id": "vendor-bank-change-verification",
+  "issuer": "finance-ops",
+  "max_age_seconds": 86400,
+  "method": "callback_known_number",
+  "proposed_by": "finance-lead",
+  "source": "email",
+  "template": "require_verification",
+  "tool": "vendor_payment.update_bank_account",
+  "vendor_id": "vendor-123"
+}
