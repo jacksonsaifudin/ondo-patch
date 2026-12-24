@@ -15,6 +15,7 @@
 //!   is treated as invalid rather than merely unequal. Evidence bound
 //!   with `equals_arg` is the exception: strings must match exactly.
 
+use crate::hash::{hash_equal, rule_approval_hash, valid_hash};
 use crate::json::{compare_numbers, Error, Value};
 use crate::time::parse_utc;
 use std::cmp::Ordering;
@@ -480,12 +481,18 @@ pub struct Rule {
     pub tool: String,
     pub scope_fields: Vec<Condition>,
     pub match_conditions: Vec<Condition>,
+    /// Alternative triggers: the rule matches when any one holds.
+    /// This is how max_amount expresses "over the limit OR below
+    /// zero" as one forbid rule.
+    pub match_any: Vec<Condition>,
+    pub template: Option<String>,
     pub action: Action,
     pub created_at: i64,
     pub expires_at: i64,
     pub proposed_by: String,
     pub approver: Option<String>,
     pub approved_at: Option<i64>,
+    pub approved_hash: Option<String>,
     pub revoked_at: Option<i64>,
 }
 
@@ -496,12 +503,14 @@ const RULE_KEYS: &[&str] = &[
     "tool",
     "scope_fields",
     "match",
+    "match_any",
     "action",
     "created_at",
     "expires_at",
     "proposed_by",
     "approver",
     "approved_at",
+    "approved_hash",
     "revoked_by",
     "revoked_at",
     "revoke_reason",
@@ -537,13 +546,27 @@ pub fn parse_rule(doc: &Value) -> Result<Rule, Error> {
     };
     let scope_fields = parse_condition_list(doc, "scope_fields", "rule")?;
     let match_conditions = parse_condition_list(doc, "match", "rule")?;
-    for condition in scope_fields.iter().chain(match_conditions.iter()) {
+    let match_any = match doc.get("match_any") {
+        None => Vec::new(),
+        Some(_) => parse_condition_list(doc, "match_any", "rule")?,
+    };
+    for condition in scope_fields
+        .iter()
+        .chain(match_conditions.iter())
+        .chain(match_any.iter())
+    {
         validate_condition_role(condition, ConditionRole::Gate)?;
     }
-    if match_conditions.is_empty() {
+    if match_conditions.is_empty() && match_any.is_empty() {
         return Err(err(
             "invalid_rule",
             "a rule needs at least one match condition; tool-wide rules are not accepted",
+        ));
+    }
+    if match_any.len() == 1 {
+        return Err(err(
+            "invalid_rule",
+            "match_any needs at least two alternatives; use match for one condition",
         ));
     }
     let action = parse_action(required(doc, "action", "rule")?)?;
@@ -576,7 +599,8 @@ pub fn parse_rule(doc: &Value) -> Result<Rule, Error> {
             ));
         }
     }
-    if let Some(template) = optional_identifier(doc, "template", "rule")? {
+    let template = optional_identifier(doc, "template", "rule")?;
+    if let Some(template) = &template {
         if !matches!(
             template.as_str(),
             "require_verification" | "max_amount" | "forbid_untrusted_value" | "require_escalation"
@@ -584,6 +608,22 @@ pub fn parse_rule(doc: &Value) -> Result<Rule, Error> {
             return Err(err("invalid_rule", "rule template is not a known template"));
         }
     }
+    validate_template_invariants(template.as_deref(), &action, &match_conditions, &match_any)?;
+    let approved_hash = match doc.get("approved_hash") {
+        None => None,
+        Some(value) => {
+            let text = value
+                .as_str()
+                .ok_or_else(|| err("invalid_rule", "approved_hash must be a sha256 hash string"))?;
+            if !valid_hash(text) {
+                return Err(err(
+                    "invalid_rule",
+                    "approved_hash must look like sha256:<64 lowercase hex digits>",
+                ));
+            }
+            Some(text.to_string())
+        }
+    };
     if approver.as_deref() == Some(proposed_by.as_str()) {
         return Err(err(
             "invalid_rule",
@@ -596,6 +636,7 @@ pub fn parse_rule(doc: &Value) -> Result<Rule, Error> {
         Status::Candidate => {
             if approver.is_some()
                 || approved_at.is_some()
+                || approved_hash.is_some()
                 || revoked_by.is_some()
                 || revoked_at.is_some()
                 || revoke_reason.is_some()
@@ -607,10 +648,10 @@ pub fn parse_rule(doc: &Value) -> Result<Rule, Error> {
             }
         }
         Status::Approved => {
-            if approver.is_none() || approved_at.is_none() {
+            if approver.is_none() || approved_at.is_none() || approved_hash.is_none() {
                 return Err(err(
                     "invalid_rule",
-                    "an approved rule must record approver and approved_at",
+                    "an approved rule must record approver, approved_at, and approved_hash; approve a candidate instead of writing approval fields by hand",
                 ));
             }
             if revoked_by.is_some() || revoked_at.is_some() || revoke_reason.is_some() {
@@ -665,20 +706,156 @@ pub fn parse_rule(doc: &Value) -> Result<Rule, Error> {
         }
     }
 
+    // The approval stamp covers the rule body, the approver, and the
+    // approval time. Editing any of them after approval — widening
+    // scope, weakening a requirement, extending expiry, swapping the
+    // approver — breaks the hash and the rule stops validating, so
+    // check fails closed instead of enforcing an unapproved edit.
+    // A rule that was approved and later revoked keeps its stamp.
+    if approver.is_some() {
+        match &approved_hash {
+            Some(stamp) if hash_equal(stamp, &rule_approval_hash(doc)) => {}
+            _ => {
+                return Err(err(
+                    "approval_hash_mismatch",
+                    "approved_hash does not match the rule contents; the rule was changed after approval or never approved through approve",
+                ))
+            }
+        }
+    } else if approved_hash.is_some() {
+        return Err(err(
+            "invalid_rule",
+            "approved_hash without an approver is inconsistent",
+        ));
+    }
+
     Ok(Rule {
         id,
         status,
         tool,
         scope_fields,
         match_conditions,
+        match_any,
+        template,
         action,
         created_at,
         expires_at,
         proposed_by,
         approver,
         approved_at,
+        approved_hash,
         revoked_at,
     })
+}
+
+/// A template label is a promise about the rule body. A hand-written
+/// rule may not claim `require_verification` while quietly dropping
+/// the bound_value requirement that stops evidence replay, nor claim
+/// `max_amount` without the non-negative floor. Rules without a
+/// template label stay fully general.
+fn validate_template_invariants(
+    template: Option<&str>,
+    action: &Action,
+    match_conditions: &[Condition],
+    match_any: &[Condition],
+) -> Result<(), Error> {
+    if template == Some("max_amount") {
+        // The cap is a forbid over two alternatives on the same amount
+        // field: over the limit, or below zero. Either one missing
+        // means the label is lying about the protection.
+        let ceiling = match_any.iter().find(|c| {
+            c.path.starts_with("args.")
+                && c.op == Op::Gt
+                && matches!(&c.value, Some(Value::Number(n)) if compare_numbers(n, "0") == Some(Ordering::Greater))
+        });
+        let floor_ok = match ceiling {
+            Some(ceiling) => match_any.iter().any(|c| {
+                c.path == ceiling.path
+                    && c.op == Op::Lt
+                    && matches!(&c.value, Some(Value::Number(n)) if compare_numbers(n, "0") == Some(Ordering::Equal))
+            }),
+            None => false,
+        };
+        // Exactly the two alternatives, and no extra match trigger:
+        // a hand-written "max_amount" that only fires for email
+        // traffic is not a cap, whatever its label claims.
+        if !matches!(action, Action::Forbid)
+            || ceiling.is_none()
+            || !floor_ok
+            || match_any.len() != 2
+            || !match_conditions.is_empty()
+        {
+            return Err(err(
+                "invalid_rule",
+                "max_amount requires a forbid action with exactly the match_any alternatives amount gt limit and amount lt 0 on the same field, and no extra match conditions",
+            ));
+        }
+        return Ok(());
+    }
+    let requirements = match action {
+        Action::Require(requirements) => requirements,
+        Action::Forbid => {
+            if matches!(
+                template,
+                Some("require_verification" | "require_escalation")
+            ) {
+                return Err(err(
+                    "invalid_rule",
+                    "this template compiles to a require action, not forbid",
+                ));
+            }
+            return Ok(());
+        }
+    };
+    if matches!(
+        template,
+        Some("require_verification" | "require_escalation")
+    ) {
+        // The label promises the whole compiled shape, not one
+        // requirement: bound_value tied to args AND non-empty (an
+        // empty destination with empty evidence must not ALLOW), an
+        // artifact, an issuer, and a freshness window.
+        let bound = requirements.iter().find(|c| {
+            c.path.starts_with("evidence.")
+                && c.path.ends_with(".bound_value")
+                && c.op == Op::Eq
+                && c.equals_arg
+                    .as_deref()
+                    .map(|target| target.starts_with("args."))
+                    .unwrap_or(false)
+        });
+        // Every promised field must live in the same evidence section
+        // as bound_value. Matching by suffix alone would accept
+        // `args.artifact_id`, which the caller writes itself.
+        let section = bound.and_then(|b| b.path.strip_suffix(".bound_value"));
+        let has = |field: &str, op: Op| {
+            section.is_some_and(|section| {
+                let path = format!("{section}.{field}");
+                requirements.iter().any(|c| c.path == path && c.op == op)
+            })
+        };
+        let complete = bound.is_some()
+            && requirements
+                .iter()
+                .any(|c| Some(&c.path) == bound.map(|b| &b.path) && c.op == Op::NonemptyString)
+            && has("artifact_id", Op::NonemptyString)
+            && has("issuer", Op::Eq)
+            && section.is_some_and(|section| {
+                requirements.iter().any(|c| {
+                    c.op == Op::FreshWithinSeconds
+                        && c.path
+                            .strip_prefix(section)
+                            .is_some_and(|rest| rest.starts_with('.'))
+                })
+            });
+        if !complete {
+            return Err(err(
+                "invalid_rule",
+                "this template requires bound_value tied to an args field and non-empty, plus artifact_id, issuer, and freshness requirements",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn parse_action(doc: &Value) -> Result<Action, Error> {

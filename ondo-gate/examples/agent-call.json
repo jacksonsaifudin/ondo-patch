@@ -1,0 +1,10 @@
+{
+  "tool": "vendor_payment.update_bank_account",
+  "actor": "agent",
+  "args": {
+    "vendor_id": "vendor-123",
+    "change_type": "bank_account",
+    "source": "email",
+    "new_account_ref": "acct-redacted-new"
+  }
+}

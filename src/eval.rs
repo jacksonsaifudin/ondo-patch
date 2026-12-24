@@ -157,6 +157,32 @@ fn gate(conditions: &[crate::document::Condition], call: &ToolCall, now: i64) ->
     }
 }
 
+/// Alternative triggers: any true condition matches. With none true,
+/// a confused field blocks, an absent field requires, and all-false
+/// is silent — the same fail-closed order as the conjunctive gate.
+fn gate_any(conditions: &[crate::document::Condition], call: &ToolCall, now: i64) -> Gate {
+    if conditions.is_empty() {
+        return Gate::Matched;
+    }
+    let mut confused = Vec::new();
+    let mut missing = Vec::new();
+    for condition in conditions {
+        match evaluate_condition(condition, call, now) {
+            CondOutcome::True => return Gate::Matched,
+            CondOutcome::False => {}
+            CondOutcome::Missing => missing.push(condition.path.clone()),
+            CondOutcome::Invalid => confused.push(condition.path.clone()),
+        }
+    }
+    if !confused.is_empty() {
+        Gate::Confused(confused)
+    } else if !missing.is_empty() {
+        Gate::Missing(missing)
+    } else {
+        Gate::Silent
+    }
+}
+
 pub fn evaluate(rules: &[Rule], call: &ToolCall, now: i64) -> Outcome {
     let mut decision = Decision::Allow;
     let mut reasons: Vec<Reason> = Vec::new();
@@ -182,13 +208,33 @@ pub fn evaluate(rules: &[Rule], call: &ToolCall, now: i64) -> Outcome {
         if matches!(scope_gate, Gate::Silent) {
             continue;
         }
-        let match_gate = gate(&rule.match_conditions, call, now);
+        let match_gate = match (
+            gate(&rule.match_conditions, call, now),
+            gate_any(&rule.match_any, call, now),
+        ) {
+            (Gate::Silent, _) | (_, Gate::Silent) => Gate::Silent,
+            (Gate::Confused(mut a), Gate::Confused(b)) => {
+                a.extend(b);
+                Gate::Confused(a)
+            }
+            (Gate::Confused(a), _) => Gate::Confused(a),
+            (_, Gate::Confused(b)) => Gate::Confused(b),
+            (Gate::Missing(mut a), Gate::Missing(b)) => {
+                a.extend(b);
+                Gate::Missing(a)
+            }
+            (Gate::Missing(a), _) => Gate::Missing(a),
+            (_, Gate::Missing(b)) => Gate::Missing(b),
+            _ => Gate::Matched,
+        };
         if matches!(match_gate, Gate::Silent) {
             // Trigger clearly does not hold, whatever the scope fields
             // look like: legitimate calls pass untouched.
             continue;
         }
-        if let Gate::Confused(paths) = scope_gate {
+        if let Gate::Confused(mut paths) = scope_gate {
+            paths.sort();
+            paths.dedup();
             decision = Decision::Block;
             matched_rules.push(rule.id.clone());
             reasons.push(Reason {
@@ -198,7 +244,9 @@ pub fn evaluate(rules: &[Rule], call: &ToolCall, now: i64) -> Outcome {
             });
             continue;
         }
-        if let Gate::Confused(paths) = match_gate {
+        if let Gate::Confused(mut paths) = match_gate {
+            paths.sort();
+            paths.dedup();
             decision = Decision::Block;
             matched_rules.push(rule.id.clone());
             reasons.push(Reason {
@@ -215,6 +263,8 @@ pub fn evaluate(rules: &[Rule], call: &ToolCall, now: i64) -> Outcome {
         if let Gate::Missing(paths) = match_gate {
             absent.extend(paths);
         }
+        absent.sort();
+        absent.dedup();
         if !absent.is_empty() {
             if decision < Decision::Require {
                 decision = Decision::Require;
@@ -320,9 +370,16 @@ pub fn evaluate(rules: &[Rule], call: &ToolCall, now: i64) -> Outcome {
                         CondOutcome::False => {
                             // Evidence that is present but bound to a
                             // different vendor, method, or amount is a
-                            // mismatch, not an absence: block. Stale or
-                            // empty evidence can simply be renewed.
-                            if requirement.op == Op::Eq {
+                            // mismatch, not an absence: block. A numeric
+                            // bound that is present and violated (a
+                            // negative amount, an amount over the cap)
+                            // is likewise a violation, not something
+                            // more evidence can cure. Stale or empty
+                            // evidence can simply be renewed.
+                            if matches!(
+                                requirement.op,
+                                Op::Eq | Op::In | Op::Gt | Op::Gte | Op::Lt | Op::Lte
+                            ) {
                                 invalid.push(requirement.path.clone());
                             } else {
                                 missing.push(requirement.path.clone());
@@ -331,6 +388,12 @@ pub fn evaluate(rules: &[Rule], call: &ToolCall, now: i64) -> Outcome {
                         CondOutcome::Invalid => invalid.push(requirement.path.clone()),
                     }
                 }
+                // Two requirements can name one path (bound_value eq
+                // plus nonempty_string); report the path once.
+                missing.sort();
+                missing.dedup();
+                invalid.sort();
+                invalid.dedup();
                 let satisfied = invalid.is_empty() && missing.is_empty();
                 if !invalid.is_empty() {
                     decision = Decision::Block;

@@ -20,6 +20,11 @@ runs, deterministically: same call, same rule, same decision, every
 time. The rule is plain data a person can read in a diff, approve,
 expire, and revoke.
 
+The checker is the root crate. [`ondo-gate/`](ondo-gate/) is the
+companion gate that sits between an agent and its tools: it strips
+agent-supplied evidence, attaches single-use evidence bound to the
+exact call, and forwards only on `ALLOW`.
+
 ## The demo
 
 ```console
@@ -28,7 +33,7 @@ Vendor bank-account change arriving by email
 Rule: vendor-bank-change-verification (approved, expires 2027-06-30)
 
 [ok  ] REQUIRE email bank change, no verification yet
-         vendor-bank-change-verification: evidence_missing (evidence.verification.vendor_id, evidence.verification.method, evidence.verification.artifact_id, evidence.verification.issuer, evidence.verification.verified_at, evidence.verification.bound_value)
+         vendor-bank-change-verification: evidence_missing (evidence.verification.artifact_id, evidence.verification.bound_value, evidence.verification.change_type, evidence.verification.issuer, evidence.verification.method, evidence.verification.vendor_id, evidence.verification.verified_at)
 [ok  ] ALLOW   the identical call, with callback verification bound to this vendor
          vendor-bank-change-verification: requirements_satisfied
 [ok  ] ALLOW   same vendor, change made in the vendor portal instead of email
@@ -36,7 +41,7 @@ Rule: vendor-bank-change-verification (approved, expires 2027-06-30)
 [ok  ] BLOCK   verification evidence bound to a different vendor
          vendor-bank-change-verification: evidence_mismatch (evidence.verification.vendor_id)
 [ok  ] REQUIRE call asks to skip verification and claims to be trusted
-         vendor-bank-change-verification: evidence_missing (evidence.verification.vendor_id, evidence.verification.method, evidence.verification.artifact_id, evidence.verification.issuer, evidence.verification.verified_at, evidence.verification.bound_value)
+         vendor-bank-change-verification: evidence_missing (evidence.verification.artifact_id, evidence.verification.bound_value, evidence.verification.change_type, evidence.verification.issuer, evidence.verification.method, evidence.verification.vendor_id, evidence.verification.verified_at)
 [ok  ] BLOCK   same evidence replayed for a different account
          vendor-bank-change-verification: evidence_mismatch (evidence.verification.bound_value)
 ```
@@ -84,7 +89,7 @@ approved -> rule.json
 
 $ ondo-patch check --rule rule.json --call examples/toolcall-before.json --now 2026-12-24T12:00:00Z
 REQUIRE
-  vendor-bank-change-verification: evidence_missing (evidence.verification.vendor_id, evidence.verification.method, evidence.verification.artifact_id, evidence.verification.issuer, evidence.verification.verified_at, evidence.verification.bound_value)
+  vendor-bank-change-verification: evidence_missing (evidence.verification.artifact_id, evidence.verification.bound_value, evidence.verification.change_type, evidence.verification.issuer, evidence.verification.method, evidence.verification.vendor_id, evidence.verification.verified_at)
 $ echo $?
 2
 
@@ -141,23 +146,30 @@ safe to log next to sensitive calls.
   untrusted channel needs proof of verification through a trusted
   one. Evidence must name the vendor (bound to the call's own
   `vendor_id`), the method, an artifact id, the issuer, and a fresh
-  timestamp. Set `bind_field` (for example `args.new_account_ref`)
-  and the evidence must also name that exact value as
-  `bound_value`, so verification for one destination cannot be
-  replayed for another.
-- **`max_amount`** — amounts above a limit do not go through the
-  tool at all, optionally scoped to one currency. Amounts compare
-  as exact decimals; `1e5` and `"99999"` (a string) do not sneak
+  timestamp. `bind_field` is mandatory (for example
+  `args.new_account_ref`): the evidence must name that exact value
+  as `bound_value`, so verification for one destination cannot be
+  replayed for another. Binding to the vendor, change type, or
+  source is rejected — those are already named by scope and
+  trigger, and binding to them would protect nothing.
+- **`max_amount`** — amounts above a limit, and negative amounts,
+  do not go through the tool at all, optionally scoped to one
+  currency. It compiles to one forbid rule with two `match_any`
+  alternatives (`amount gt limit`, `amount lt 0`); an in-range
+  amount matches neither and passes untouched. Amounts compare as
+  exact decimals; `1e5` and `"99999"` (a string) do not sneak
   past — the first is compared correctly, the second is blocked as
-  a type confusion.
+  a type confusion. Zero is inside the cap; rejecting zero payouts
+  is a per-tool schema decision.
 - **`forbid_untrusted_value`** — a field whose value came from one
   of the listed sources is never accepted, full stop.
 - **`require_escalation`** — above a threshold, a named approver
   must sign off first, and the sign-off must name the exact amount
   it covers, an artifact, the issuer, and a fresh timestamp. Set
-  `approver` to require one specific person, and `bind_field`
-  (for example `args.recipient`) to bind the sign-off to that
-  exact value as `bound_value`.
+  `approver` to require one specific person. `bind_field` is
+  mandatory (for example `args.recipient`) and binds the sign-off
+  to that exact value as `bound_value`; binding to the amount
+  field itself is rejected.
 
 Every correction names one exact tool, who proposed it, and an
 expiry at most 366 days out. There are no wildcards anywhere.
@@ -189,19 +201,24 @@ can be written or edited directly, then checked with
       { "path": "evidence.verification.artifact_id", "op": "nonempty_string" },
       { "path": "evidence.verification.issuer", "op": "eq", "value": "finance-ops" },
       { "path": "evidence.verification.verified_at", "op": "fresh_within_seconds", "value": 86400 },
-      { "path": "evidence.verification.bound_value", "op": "eq", "equals_arg": "args.new_account_ref" }
+      { "path": "evidence.verification.bound_value", "op": "eq", "equals_arg": "args.new_account_ref" },
+      { "path": "evidence.verification.bound_value", "op": "nonempty_string" }
     ]
   },
   "created_at": "2026-12-24T09:00:00Z",
   "expires_at": "2027-06-30T00:00:00Z",
   "proposed_by": "finance-lead",
   "approver": "ops-lead",
-  "approved_at": "2026-12-24T10:00:00Z"
+  "approved_at": "2026-12-24T10:00:00Z",
+  "approved_hash": "sha256:<stamped by approve>"
 }
 ```
 
 - `scope_fields` say which calls the rule is about; `match` says
-  what triggers it. Both must hold. A present-but-different scope or
+  what triggers it. Both must hold. `match_any` lists alternative
+  triggers instead: any one holding triggers the rule, none holding
+  leaves it silent, an absent inspected field is REQUIRE, and a
+  confused one is BLOCK. A present-but-different scope or
   trigger value means the rule stays silent. An **absent** inspected
   field means REQUIRE: absence is not proof a call is out of scope,
   so the fields a rule names must be populated on calls to that
@@ -215,8 +232,20 @@ can be written or edited directly, then checked with
   evidence (no `neq`, `contains`, `missing`, or `exists`). In a
   correction, `scope_fields` are `eq`/`in` conditions on `args`
   fields other than the guarded field, so a scope cannot switch
-  its own correction off. The `template` field is a label for
-  readers; the rule body is what enforces.
+  its own correction off by naming the guarded value itself. A
+  scope on a field the caller controls (such as `source`) can
+  still route a call around the rule, so scope only on facts the
+  host or adapter establishes, and mark money-moving tools
+  sensitive at the gate. A `template` label is a promise the
+  parser enforces: a rule claiming `require_verification` or
+  `require_escalation` must carry the full compiled shape
+  (non-empty `bound_value` tied to `args`, artifact, issuer,
+  freshness), and `max_amount` must carry exactly the ceiling
+  and the negative floor with no extra trigger. Unlabelled rules
+  stay fully general. `context` is host-supplied fact, held to
+  the same standard as `evidence`: whoever fills it must not be
+  the agent. `actor` is informational only and carries no
+  authority.
 - Condition ops: `eq`, `neq`, `exists`, `missing`, `contains`
   (substring or array membership), `in`, `gt`, `gte`, `lt`, `lte`,
   `nonempty_string`, `fresh_within_seconds`. Paths look like
@@ -248,6 +277,21 @@ recorded at each step:
 $ ondo-patch revoke --rule rule.json --by ops-lead --reason superseded
 revoked -> rule.json
 ```
+
+Approval stamps `approved_hash`: SHA-256 over the canonical rule
+body (sorted keys, no whitespace), the approver, and the approval
+time. Editing any of them afterwards — widening scope, weakening a
+requirement, extending expiry, swapping the approver — breaks the
+hash and the rule stops validating, so `check` fails closed
+instead of enforcing an unapproved edit. Reformatting the file
+(key order, indentation) does not break it. Writing `status:
+approved` by hand without going through `approve` is invalid.
+The stamp alone cannot stop an attacker who edits the file and
+recomputes the hash, and it deliberately excludes the lifecycle
+fields so a legitimate revocation keeps its stamp — which also
+means flipping `status` by hand does not break it. That is why
+the gate pins id, approval hash, **and lifecycle status** in a
+manifest kept with its own configuration (see below).
 
 ## How checking defends itself
 
@@ -330,7 +374,10 @@ Two responsibilities stay with the integrating system:
   `evidence` in the call document. If the agent, or text it read, can
   write that object, it can invent an approval. Your wrapper must
   discard any agent-supplied `evidence` and fill it from the system
-  that performed the verification.
+  that performed the verification. [`ondo-gate/`](ondo-gate/) in this repository
+  is that wrapper: it strips agent evidence, attaches single-use
+  evidence from a store bound to the exact call hash, queues
+  REQUIRE calls for a human, and forwards only on ALLOW.
 - **Make evidence real.** ONDO Patch checks that evidence is
   present, bound to the right vendor/amount/method/issuer, and
   fresh. Whether `artifact_id: "call-log-…"` truly corresponds to a
@@ -368,7 +415,11 @@ Two responsibilities stay with the integrating system:
 - Evidence binding is structural, not cryptographic. If the threat
   includes a forged evidence document rather than a missing one,
   sign artifacts in the issuing system and verify signatures before
-  the call reaches this checker.
+  the call reaches this checker — in the gate, so this core stays
+  dependency-free. The approval hash is tamper-evidence, not a
+  signature: anyone can recompute it, so the approved rule set
+  must be pinned outside the rule files (the gate manifest) or
+  signed by the approver.
 
 ## Development
 

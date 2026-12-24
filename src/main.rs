@@ -265,6 +265,17 @@ fn write_rule_output(
         }
         None => false,
     };
+    if let Some(default) = default_path {
+        let lock = format!("{default}.lock");
+        if path == lock
+            || (std::fs::canonicalize(&lock).is_ok()
+                && std::fs::canonicalize(&lock).ok() == std::fs::canonicalize(&path).ok())
+        {
+            return Err(usage_error(
+                "--out must not be the rule lock file; the lock would delete the output",
+            ));
+        }
+    }
     let contents = format!("{}\n", json::to_pretty(doc));
     write_atomic_owner_only(&path, &contents, args.force || in_place)?;
     Ok(path)
@@ -275,6 +286,14 @@ fn load_rules(paths: &[String]) -> Result<Vec<Rule>, Error> {
     for path in paths {
         let doc = read_json(path)?;
         rules.extend(parse_rule_document(&doc)?);
+        // Stop as soon as the cap is crossed instead of reading and
+        // parsing every file named on the command line first.
+        if rules.len() > 256 {
+            return Err(Error::new(
+                "invalid_rule",
+                "a checked set may hold at most 256 rules",
+            ));
+        }
     }
     if rules.len() > 256 {
         return Err(Error::new(
@@ -325,7 +344,14 @@ fn cmd_compile(args: &Args) -> u8 {
         if args.output.is_none() {
             return Err(usage_error("compile needs --out <rule.json>"));
         }
-        if args.output.as_deref() == Some(input) {
+        let same_file = args.output.as_deref() == Some(input)
+            || (std::fs::canonicalize(input).is_ok()
+                && std::fs::canonicalize(input).ok()
+                    == args
+                        .output
+                        .as_deref()
+                        .and_then(|o| std::fs::canonicalize(o).ok()));
+        if same_file {
             return Err(usage_error(
                 "compile --out must differ from --in; the correction is not overwritten",
             ));

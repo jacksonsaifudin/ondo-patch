@@ -11,6 +11,7 @@ pub mod compile;
 pub mod demo;
 pub mod document;
 pub mod eval;
+pub mod hash;
 pub mod io;
 pub mod json;
 pub mod time;

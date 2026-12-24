@@ -2,6 +2,7 @@ use ondo_patch::compile::{approve_rule, compile_correction, revoke_rule};
 use ondo_patch::demo;
 use ondo_patch::document::{parse_rule, parse_rule_document, parse_tool_call, Rule};
 use ondo_patch::eval::{evaluate, Decision, Outcome};
+use ondo_patch::hash::rule_approval_hash;
 use ondo_patch::json::{self, compare_numbers, Value};
 use ondo_patch::time::{format_utc, parse_utc};
 use std::cmp::Ordering;
@@ -60,6 +61,13 @@ fn remove(doc: &mut Value, path: &[&str]) {
 
 fn text(value: &str) -> Value {
     Value::String(value.to_string())
+}
+
+/// Re-stamp a mutated approved rule, simulating a fresh approval of
+/// exactly that body. Tamper tests mutate without re-stamping.
+fn restamp(doc: &mut Value) {
+    let stamp = rule_approval_hash(doc);
+    set(doc, &["approved_hash"], text(&stamp));
 }
 
 fn judge(rules: &[Rule], call_doc: &Value) -> Outcome {
@@ -789,6 +797,7 @@ fn duplicate_rule_ids_rejected() {
 fn rule_array_of_distinct_rules_accepted() {
     let mut second = parse(demo::RULE_JSON);
     set(&mut second, &["id"], text("second-rule"));
+    restamp(&mut second);
     let doc = Value::Array(vec![parse(demo::RULE_JSON), second]);
     assert_eq!(parse_rule_document(&doc).unwrap().len(), 2);
 }
@@ -1112,7 +1121,7 @@ fn escalation_with_bound_signoff_allows() {
     let rules = vec![approved_rule(ESCALATION)];
     let doc = parse(
         r#"{"tool": "payout.send", "args": {"amount": 7500, "recipient": "vendor-a"},
-            "evidence": {"escalation": {"approved_by": "finance-lead", "amount": 7500,
+            "evidence": {"escalation": {"approved_by": "finance-director", "amount": 7500,
             "artifact_id": "ticket-881", "issuer": "finance-ops",
             "bound_value": "vendor-a",
             "approved_at": "2026-12-24T11:00:00Z"}}}"#,
@@ -1125,7 +1134,7 @@ fn escalation_signoff_for_other_amount_blocks() {
     let rules = vec![approved_rule(ESCALATION)];
     let doc = parse(
         r#"{"tool": "payout.send", "args": {"amount": 7500, "recipient": "vendor-a"},
-            "evidence": {"escalation": {"approved_by": "finance-lead", "amount": 100,
+            "evidence": {"escalation": {"approved_by": "finance-director", "amount": 100,
             "artifact_id": "ticket-881", "issuer": "finance-ops",
             "bound_value": "vendor-a",
             "approved_at": "2026-12-24T11:00:00Z"}}}"#,
@@ -1168,6 +1177,9 @@ fn every_require_rule_must_be_satisfied() {
             r#"{"type": "require", "requirements": [{"path": "evidence.second_review.artifact_id", "op": "nonempty_string"}]}"#,
         ),
     );
+    restamp(&mut second);
+    remove(&mut second, &["template"]);
+    restamp(&mut second);
     rules.extend(parse_rule_document(&second).unwrap());
     assert_eq!(judge(&rules, &after()).decision, Decision::Require);
 }
@@ -1187,16 +1199,23 @@ fn decision_is_independent_of_rule_order() {
 // ---------- condition language ----------
 
 fn custom_rule(match_json: &str, action_json: &str) -> Vec<Rule> {
-    let doc = parse(&format!(
-        r#"{{"version": 1, "id": "custom-rule", "status": "approved",
+    // Hand-written rules go through the same approval as compiled
+    // ones: candidate first, then approve stamps the hash.
+    let candidate = parse(&format!(
+        r#"{{"version": 1, "id": "custom-rule", "status": "candidate",
             "tool": "thing.do", "scope_fields": [], "match": {match_json},
             "action": {action_json},
             "created_at": "2026-12-24T09:00:00Z",
             "expires_at": "2027-06-30T00:00:00Z",
-            "proposed_by": "finance-lead", "approver": "ops-lead",
-            "approved_at": "2026-12-24T10:00:00Z"}}"#
+            "proposed_by": "finance-lead"}}"#
     ));
-    parse_rule_document(&doc).expect("custom rule is valid")
+    let approved = approve_rule(
+        &candidate,
+        "ops-lead",
+        parse_utc("2026-12-24T10:00:00Z").unwrap(),
+    )
+    .expect("custom candidate approves");
+    parse_rule_document(&approved).expect("custom rule is valid")
 }
 
 #[test]
@@ -1399,6 +1418,7 @@ fn self_approved_hand_written_rule_rejected() {
 fn future_approval_does_not_enforce_yet() {
     let mut doc = parse(demo::RULE_JSON);
     set(&mut doc, &["approved_at"], text("2027-06-29T00:00:00Z"));
+    restamp(&mut doc);
     let rules = parse_rule_document(&doc).unwrap();
     assert_eq!(judge(&rules, &after()).decision, Decision::Require);
 }
@@ -1466,7 +1486,7 @@ fn escalation_signoff_replayed_for_different_recipient_blocks() {
     let rules = vec![approved_rule(ESCALATION)];
     let doc = parse(
         r#"{"tool": "payout.send", "args": {"amount": 7500, "recipient": "attacker"},
-            "evidence": {"escalation": {"approved_by": "finance-lead", "amount": 7500,
+            "evidence": {"escalation": {"approved_by": "finance-director", "amount": 7500,
             "artifact_id": "ticket-881", "issuer": "finance-ops",
             "bound_value": "vendor-a",
             "approved_at": "2026-12-24T11:00:00Z"}}}"#,

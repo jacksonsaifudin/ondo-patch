@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "rules": [
+    {
+      "id": "vendor-bank-change-verification",
+      "approved_hash": "sha256:bf0bbf5daa8fd6e22d84b42d3207d0ea6a0554e7570e8488cb9debb6271bec87",
+      "status": "approved"
+    }
+  ]
+}

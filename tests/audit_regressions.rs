@@ -207,3 +207,28 @@ fn vendor_binding_must_match_exactly_too() {
     );
     assert_eq!(check(&dir, RULE, &call), 3);
 }
+
+#[test]
+fn template_label_cannot_be_satisfied_from_caller_args() {
+    let text = include_str!("../examples/rule.json");
+    for field in ["artifact_id", "issuer", "verified_at"] {
+        let moved = text.replace(
+            &format!("evidence.verification.{field}"),
+            &format!("args.{field}"),
+        );
+        // Candidate form, so only the template check can reject it.
+        let mut doc = ondo_patch::json::parse(&moved).unwrap();
+        if let ondo_patch::json::Value::Object(entries) = &mut doc {
+            entries.retain(|(k, _)| {
+                !matches!(k.as_str(), "approver" | "approved_at" | "approved_hash")
+            });
+            for (k, v) in entries.iter_mut() {
+                if k == "status" {
+                    *v = ondo_patch::json::Value::String("candidate".into());
+                }
+            }
+        }
+        let error = ondo_patch::document::parse_rule(&doc).unwrap_err();
+        assert_eq!(error.code, "invalid_rule", "{field}");
+    }
+}

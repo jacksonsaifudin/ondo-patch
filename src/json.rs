@@ -487,9 +487,18 @@ fn normalize_decimal(text: &str) -> Option<(i32, String, i64)> {
         Some(r) => (true, r),
         None => (false, text),
     };
-    let (mantissa, exp_part) = match rest.find(['e', 'E']) {
-        Some(idx) => (&rest[..idx], rest[idx + 1..].parse::<i64>().ok()?),
-        None => (rest, 0),
+    let (mantissa, exp_text) = match rest.find(['e', 'E']) {
+        Some(idx) => (&rest[..idx], Some(&rest[idx + 1..])),
+        None => (rest, None),
+    };
+    // Zero is zero at any exponent: 0e10001 must not become
+    // "uncomparable" and block a call that is plainly in range.
+    if mantissa.bytes().all(|b| b == b'0' || b == b'.') && mantissa.bytes().any(|b| b == b'0') {
+        return Some((0, String::new(), 0));
+    }
+    let exp_part = match exp_text {
+        Some(text) => text.parse::<i64>().ok()?,
+        None => 0,
     };
     // `abs()` overflows on i64::MIN, so compare against a range.
     if !(-10_000..=10_000).contains(&exp_part) {
@@ -521,6 +530,31 @@ fn normalize_decimal(text: &str) -> Option<(i32, String, i64)> {
         return Some((0, String::new(), 0));
     }
     Some((if negative { -1 } else { 1 }, digits, exponent))
+}
+
+/// Canonical text for a JSON number: 100, 100.0, and 1e2 are the
+/// same value and must hash the same; -0 and 0 likewise. Numbers
+/// outside the comparable exponent range keep their source text.
+pub fn canonical_number(text: &str) -> String {
+    match normalize_decimal(text) {
+        Some((0, _, _)) => "0".to_string(),
+        Some((sign, digits, exponent)) => {
+            let point = exponent + digits.len() as i64 - 1;
+            let mut out = String::new();
+            if sign < 0 {
+                out.push('-');
+            }
+            out.push_str(&digits[..1]);
+            if digits.len() > 1 {
+                out.push('.');
+                out.push_str(&digits[1..]);
+            }
+            out.push('e');
+            out.push_str(&point.to_string());
+            out
+        }
+        None => text.to_string(),
+    }
 }
 
 pub fn escape_string(s: &str, out: &mut String) {

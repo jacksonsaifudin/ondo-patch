@@ -11,6 +11,7 @@
       "artifact_id": "call-log-2026-12-24-001",
       "issuer": "finance-ops",
       "method": "callback_known_number",
+            "change_type": "bank_account",
       "vendor_id": "vendor-123",
       "verified_at": "2026-12-24T11:30:00Z",
       "bound_value": "acct-redacted-new"

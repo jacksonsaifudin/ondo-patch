@@ -18,6 +18,14 @@ fn err(code: &'static str, message: impl Into<String>) -> Error {
     Error::new(code, message.into())
 }
 
+/// Paths in error messages must not smuggle newlines or terminal
+/// escapes into logs: control characters become '?'.
+fn safe_path(path: &str) -> String {
+    path.chars()
+        .map(|c| if c.is_control() { '?' } else { c })
+        .collect()
+}
+
 /// Read a whole input document with a hard size bound. The path `-`
 /// reads standard input.
 pub fn read_bounded(path: &str) -> Result<String, Error> {
@@ -29,12 +37,16 @@ pub fn read_bounded(path: &str) -> Result<String, Error> {
             .read_to_end(&mut buffer)
             .map_err(|_| err("io_error", "could not read standard input"))?;
     } else {
-        let metadata = std::fs::metadata(path)
-            .map_err(|_| err("io_error", format!("could not open input file: {path}")))?;
+        let metadata = std::fs::metadata(path).map_err(|_| {
+            err(
+                "io_error",
+                format!("could not open input file: {}", safe_path(path)),
+            )
+        })?;
         if !metadata.is_file() {
             return Err(err(
                 "io_error",
-                format!("input is not a regular file: {path}"),
+                format!("input is not a regular file: {}", safe_path(path)),
             ));
         }
         if metadata.len() > MAX_INPUT_BYTES as u64 {
@@ -43,12 +55,19 @@ pub fn read_bounded(path: &str) -> Result<String, Error> {
                 format!("input file exceeds {MAX_INPUT_BYTES} bytes"),
             ));
         }
-        let file = std::fs::File::open(path)
-            .map_err(|_| err("io_error", format!("could not open input file: {path}")))?;
+        let file = std::fs::File::open(path).map_err(|_| {
+            err(
+                "io_error",
+                format!("could not open input file: {}", safe_path(path)),
+            )
+        })?;
         let mut handle = file.take(MAX_INPUT_BYTES as u64 + 1);
-        handle
-            .read_to_end(&mut buffer)
-            .map_err(|_| err("io_error", format!("could not read input file: {path}")))?;
+        handle.read_to_end(&mut buffer).map_err(|_| {
+            err(
+                "io_error",
+                format!("could not read input file: {}", safe_path(path)),
+            )
+        })?;
     }
     if buffer.len() > MAX_INPUT_BYTES {
         return Err(err(
@@ -87,7 +106,10 @@ pub fn lock_rule(path: &str) -> Result<RuleLock, Error> {
     }
     Err(err(
         "io_error",
-        format!("rule is locked; if no other command is running, delete {path}.lock"),
+        format!(
+            "rule is locked; if no other command is running, delete {}.lock",
+            safe_path(path)
+        ),
     ))
 }
 
@@ -100,13 +122,16 @@ pub fn write_atomic_owner_only(path: &str, contents: &str, overwrite: bool) -> R
         if metadata.file_type().is_symlink() {
             return Err(err(
                 "io_error",
-                format!("refusing to write through a symlink: {path}"),
+                format!("refusing to write through a symlink: {}", safe_path(path)),
             ));
         }
         if !overwrite {
             return Err(err(
                 "output_exists",
-                format!("output file already exists (pass --force to replace it): {path}"),
+                format!(
+                    "output file already exists (pass --force to replace it): {}",
+                    safe_path(path)
+                ),
             ));
         }
     }
@@ -122,14 +147,17 @@ pub fn write_atomic_owner_only(path: &str, contents: &str, overwrite: bool) -> R
             "io_error",
             format!(
                 "refusing to write through a symlinked directory: {}",
-                parent.display()
+                safe_path(&parent.display().to_string())
             ),
         ));
     }
     if !parent.is_dir() {
         return Err(err(
             "io_error",
-            format!("output directory does not exist: {}", parent.display()),
+            format!(
+                "output directory does not exist: {}",
+                safe_path(&parent.display().to_string())
+            ),
         ));
     }
 
@@ -160,6 +188,15 @@ pub fn write_atomic_owner_only(path: &str, contents: &str, overwrite: bool) -> R
 
     let write_result = (|| -> Result<(), Error> {
         use std::io::Write;
+        #[cfg(unix)]
+        {
+            // Mode 0600 at create is still masked by umask; set it
+            // explicitly so the file is owner-only, not 0000 or 0644.
+            use std::os::unix::fs::PermissionsExt;
+            temp_file
+                .set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|_| err("io_error", "could not set output permissions"))?;
+        }
         temp_file
             .write_all(contents.as_bytes())
             .map_err(|_| err("io_error", "could not write the output file"))?;
@@ -167,12 +204,38 @@ pub fn write_atomic_owner_only(path: &str, contents: &str, overwrite: bool) -> R
             .sync_all()
             .map_err(|_| err("io_error", "could not flush the output file"))?;
         drop(temp_file);
-        std::fs::rename(&temp_path, target).map_err(|_| {
-            err(
-                "io_error",
-                format!("could not move output into place: {path}"),
-            )
-        })?;
+        if overwrite {
+            std::fs::rename(&temp_path, target).map_err(|_| {
+                err(
+                    "io_error",
+                    format!("could not move output into place: {}", safe_path(path)),
+                )
+            })?;
+        } else {
+            // No-replace: hard-link fails if the target appeared
+            // after the existence check, where rename would have
+            // silently overwritten it.
+            match std::fs::hard_link(&temp_path, target) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(&temp_path);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(err(
+                        "output_exists",
+                        format!(
+                            "output file already exists (pass --force to replace it): {}",
+                            safe_path(path)
+                        ),
+                    ));
+                }
+                Err(_) => {
+                    return Err(err(
+                        "io_error",
+                        format!("could not move output into place: {}", safe_path(path)),
+                    ));
+                }
+            }
+        }
         #[cfg(unix)]
         {
             // Make the rename itself durable.

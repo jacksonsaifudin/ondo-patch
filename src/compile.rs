@@ -11,6 +11,7 @@ use crate::document::{
     parse_condition_list, parse_rule, valid_identifier, valid_path, Condition, Op,
     MAX_RULE_LIFETIME_SECONDS,
 };
+use crate::hash::rule_approval_hash;
 use crate::json::{Error, Value};
 use crate::time::{format_utc, parse_utc};
 
@@ -141,10 +142,16 @@ fn reject_scope_on(scope_fields: &[Condition], guarded_path: &str) -> Result<(),
     Ok(())
 }
 
-fn opt_bind_field(doc: &Value) -> Result<Option<String>, Error> {
+/// bind_field is mandatory for evidence templates: without it,
+/// verification for one destination replays for another inside its
+/// freshness window.
+fn req_bind_field(doc: &Value) -> Result<String, Error> {
     match doc.get("bind_field") {
-        None => Ok(None),
-        Some(_) => Ok(Some(req_path(doc, "bind_field")?)),
+        None => Err(err(
+            "missing_field",
+            "correction requires bind_field (for example args.new_account_ref) so evidence is tied to the exact value it approves",
+        )),
+        Some(_) => req_path(doc, "bind_field"),
     }
 }
 
@@ -227,6 +234,26 @@ fn assemble(
     action: Value,
     now: i64,
 ) -> Result<Value, Error> {
+    assemble_any(
+        common,
+        template,
+        scope_fields,
+        match_conditions,
+        &[],
+        action,
+        now,
+    )
+}
+
+fn assemble_any(
+    common: &Common,
+    template: &str,
+    scope_fields: &[Condition],
+    match_conditions: &[Condition],
+    match_any: &[Condition],
+    action: Value,
+    now: i64,
+) -> Result<Value, Error> {
     let conditions_value =
         |list: &[Condition]| Value::Array(list.iter().map(Condition::to_value).collect());
     let mut entries: Vec<(String, Value)> = vec![
@@ -245,6 +272,9 @@ fn assemble(
         ("proposed_by".to_string(), text(&common.proposed_by)),
         ("template".to_string(), text(template)),
     ];
+    if !match_any.is_empty() {
+        entries.push(("match_any".to_string(), conditions_value(match_any)));
+    }
     if let Some(description) = &common.description {
         entries.push(("description".to_string(), text(description)));
     }
@@ -330,7 +360,16 @@ fn compile_require_verification(doc: &Value, now: i64) -> Result<Value, Error> {
     let issuer = req_identifier(doc, "issuer")?;
     let prefix = opt_evidence_prefix(doc, "evidence.verification")?;
     let max_age = opt_max_age(doc)?;
-    let bind_field = opt_bind_field(doc)?;
+    let bind_field = req_bind_field(doc)?;
+    if matches!(
+        bind_field.as_str(),
+        "args.vendor_id" | "args.change_type" | "args.source"
+    ) {
+        return Err(err(
+            "invalid_correction",
+            "bind_field must name the value being changed (for example args.new_account_ref), not the vendor, change type, or source that scope and trigger already name",
+        ));
+    }
 
     let scope_fields = vec![condition(
         "args.vendor_id",
@@ -355,6 +394,15 @@ fn compile_require_verification(doc: &Value, now: i64) -> Result<Value, Error> {
             Some(text(&method)),
             None,
         ),
+        // The proof names what kind of change it verified, so a
+        // bank-account callback cannot cover an email-address change
+        // to the same bound value.
+        condition(
+            &format!("{prefix}.change_type"),
+            Op::Eq,
+            None,
+            Some("args.change_type"),
+        ),
         condition(
             &format!("{prefix}.artifact_id"),
             Op::NonemptyString,
@@ -374,17 +422,21 @@ fn compile_require_verification(doc: &Value, now: i64) -> Result<Value, Error> {
             None,
         ),
     ];
-    if let Some(bind_field) = &bind_field {
-        // Bind the evidence to the exact value being changed, so a
-        // verification for one destination cannot be replayed for
-        // another inside its freshness window.
-        requirements.push(condition(
-            &format!("{prefix}.bound_value"),
-            Op::Eq,
-            None,
-            Some(bind_field),
-        ));
-    }
+    // Bind the evidence to the exact value being changed, so a
+    // verification for one destination cannot be replayed for
+    // another inside its freshness window.
+    requirements.push(condition(
+        &format!("{prefix}.bound_value"),
+        Op::Eq,
+        None,
+        Some(&bind_field),
+    ));
+    requirements.push(condition(
+        &format!("{prefix}.bound_value"),
+        Op::NonemptyString,
+        None,
+        None,
+    ));
     assemble(
         &common,
         "require_verification",
@@ -395,7 +447,13 @@ fn compile_require_verification(doc: &Value, now: i64) -> Result<Value, Error> {
     )
 }
 
-/// "Amounts above this limit do not go through this tool at all."
+/// "Amounts above this limit — and negative amounts — do not go
+/// through this tool at all."
+///
+/// Compiled as one forbid rule with two match_any alternatives:
+/// amount over the limit, or amount below zero. An in-range amount
+/// matches neither and passes untouched; a missing amount is
+/// REQUIRE and a string amount is BLOCK, never a silent pass.
 fn compile_max_amount(doc: &Value, now: i64) -> Result<Value, Error> {
     reject_unknown(
         doc,
@@ -439,17 +497,21 @@ fn compile_max_amount(doc: &Value, now: i64) -> Result<Value, Error> {
         }
     }
     reject_scope_on(&scope_fields, &amount_field)?;
-    let match_conditions = vec![condition(
-        &amount_field,
-        Op::Gt,
-        Some(Value::Number(limit)),
-        None,
-    )];
-    assemble(
+    let match_any = vec![
+        condition(&amount_field, Op::Gt, Some(Value::Number(limit)), None),
+        condition(
+            &amount_field,
+            Op::Lt,
+            Some(Value::Number("0".to_string())),
+            None,
+        ),
+    ];
+    assemble_any(
         &common,
         "max_amount",
         &scope_fields,
-        &match_conditions,
+        &[],
+        &match_any,
         forbid_action(),
         now,
     )
@@ -524,14 +586,26 @@ fn compile_require_escalation(doc: &Value, now: i64) -> Result<Value, Error> {
             "scope_fields",
             "approver",
             "bind_field",
+            "currency_field",
+            "currency",
         ]),
     )?;
     let common = parse_common(doc, now)?;
     let amount_field = opt_path(doc, "amount_field", "args.amount")?;
     let threshold = match doc.get("threshold") {
         Some(Value::Number(n)) => {
-            if crate::json::compare_numbers(n, "0") == Some(std::cmp::Ordering::Less) {
-                return Err(err("invalid_correction", "threshold must not be negative"));
+            // None (exponent outside the comparable range) is not
+            // "not negative": reject it like max_amount rejects an
+            // extreme limit, instead of compiling a rule that then
+            // blocks every amount as trigger_field_invalid.
+            if !matches!(
+                crate::json::compare_numbers(n, "0"),
+                Some(std::cmp::Ordering::Greater | std::cmp::Ordering::Equal)
+            ) {
+                return Err(err(
+                    "invalid_correction",
+                    "threshold must be a non-negative comparable number",
+                ));
             }
             n.clone()
         }
@@ -547,10 +621,43 @@ fn compile_require_escalation(doc: &Value, now: i64) -> Result<Value, Error> {
         None => None,
         Some(_) => Some(req_identifier(doc, "approver")?),
     };
-    let bind_field = opt_bind_field(doc)?;
+    let bind_field = req_bind_field(doc)?;
+    if bind_field == amount_field {
+        return Err(err(
+            "invalid_correction",
+            "bind_field must name the recipient or destination, not the amount field the sign-off already binds",
+        ));
+    }
+    if approver.as_deref() == Some(common.proposed_by.as_str()) {
+        return Err(err(
+            "invalid_correction",
+            "the escalation approver must differ from the person who proposed the correction",
+        ));
+    }
+    let currency = match (doc.get("currency_field"), doc.get("currency")) {
+        (None, None) => None,
+        (Some(_), Some(_)) => Some((
+            req_path(doc, "currency_field")?,
+            req_identifier(doc, "currency")?,
+        )),
+        _ => {
+            return Err(err(
+                "invalid_correction",
+                "currency_field and currency must be given together",
+            ))
+        }
+    };
     let prefix = opt_evidence_prefix(doc, "evidence.escalation")?;
     let max_age = opt_max_age(doc)?;
-    let scope_fields = opt_scope_fields(doc)?;
+    let mut scope_fields = opt_scope_fields(doc)?;
+    if let Some((currency_field, currency_code)) = &currency {
+        scope_fields.push(condition(
+            currency_field,
+            Op::Eq,
+            Some(text(currency_code)),
+            None,
+        ));
+    }
     reject_scope_on(&scope_fields, &amount_field)?;
     let match_conditions = vec![condition(
         &amount_field,
@@ -598,14 +705,27 @@ fn compile_require_escalation(doc: &Value, now: i64) -> Result<Value, Error> {
             None,
         ),
     ];
-    if let Some(bind_field) = &bind_field {
+    if let Some((currency_field, _)) = &currency {
+        // A sign-off for 6000 USD must not cover 6000 EUR.
         requirements.push(condition(
-            &format!("{prefix}.bound_value"),
+            &format!("{prefix}.currency"),
             Op::Eq,
             None,
-            Some(bind_field),
+            Some(currency_field),
         ));
     }
+    requirements.push(condition(
+        &format!("{prefix}.bound_value"),
+        Op::Eq,
+        None,
+        Some(&bind_field),
+    ));
+    requirements.push(condition(
+        &format!("{prefix}.bound_value"),
+        Op::NonemptyString,
+        None,
+        None,
+    ));
     assemble(
         &common,
         "require_escalation",
@@ -671,6 +791,11 @@ pub fn approve_rule(doc: &Value, approver: &str, now: i64) -> Result<Value, Erro
     set_field(&mut out, "status", text("approved"));
     set_field(&mut out, "approver", text(approver));
     set_field(&mut out, "approved_at", text(&format_utc(now)));
+    // Stamp what was approved. Any later edit to the rule body, the
+    // approver, or the approval time breaks this hash and the rule
+    // stops validating; re-approval is the only way back.
+    let stamp = rule_approval_hash(&out);
+    set_field(&mut out, "approved_hash", text(&stamp));
     parse_rule(&out)?;
     Ok(out)
 }

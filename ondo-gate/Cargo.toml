@@ -1,0 +1,19 @@
+[package]
+name = "ondo-gate"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.70"
+license = "Apache-2.0"
+description = "Gate between an AI agent and its tools: strips agent-supplied evidence, attaches single-use evidence bound to the exact call, and only then forwards"
+readme = "README.md"
+
+[dependencies]
+ondo-patch = { path = ".." }
+
+[[bin]]
+name = "ondo-gate"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
+codegen-units = 1

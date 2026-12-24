@@ -8,6 +8,6 @@
   "proposed_by": "finance-lead",
   "expires_at": "2027-06-30T00:00:00Z",
   "description": "Payouts above 5000 need a named approver sign-off for the exact amount.",
-  "approver": "finance-lead",
+  "approver": "finance-director",
   "bind_field": "args.recipient"
 }
